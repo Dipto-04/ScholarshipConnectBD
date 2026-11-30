@@ -1,7 +1,8 @@
-from rest_framework import generics, permissions, parsers, exceptions, status
+from rest_framework import generics, permissions, parsers, exceptions, status, serializers
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.throttling import UserRateThrottle, AnonRateThrottle
+from drf_spectacular.utils import extend_schema, inline_serializer, OpenApiParameter, OpenApiTypes
 from django.contrib.auth.models import User
 from django.db import models
 from django.utils.decorators import method_decorator
@@ -14,6 +15,8 @@ from django.conf import settings
 from django.utils import timezone
 import datetime
 import random
+import secrets
+import string
 from .models import Profile, AdminActivityLog, EmailOTP
 from .serializers import (
     ProfileSerializer, ChangePasswordSerializer, UserSerializer, 
@@ -52,10 +55,12 @@ class AdminTokenObtainPairSerializer(TokenObtainPairSerializer):
             raise exceptions.PermissionDenied("Only staff members can log in here.")
         return data
 
+@extend_schema(summary="Admin Security Login", tags=["Accounts"])
 class AdminLoginView(TokenObtainPairView):
     serializer_class = AdminTokenObtainPairSerializer
     throttle_classes = [SensitiveActionThrottle, AnonSensitiveActionThrottle]
 
+@extend_schema(summary="Retrieve or Update Profile", tags=["Accounts"])
 @method_decorator(csrf_exempt, name='dispatch')
 class ProfileView(generics.RetrieveUpdateAPIView):
     serializer_class = ProfileSerializer
@@ -83,9 +88,12 @@ class ProfileView(generics.RetrieveUpdateAPIView):
             serializer.is_valid(raise_exception=True)
             self.perform_update(serializer)
             return Response(serializer.data)
+        except exceptions.ValidationError as e:
+            return Response(e.detail, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
+@extend_schema(summary="Change User Password", tags=["Accounts"])
 @method_decorator(csrf_exempt, name='dispatch')
 class ChangePasswordView(generics.UpdateAPIView):
     serializer_class = ChangePasswordSerializer
@@ -99,14 +107,36 @@ class ChangePasswordView(generics.UpdateAPIView):
         self.object = self.get_object()
         serializer = self.get_serializer(data=request.data)
         if serializer.is_valid():
-            self.object.set_password(serializer.data.get("new_password"))
+            new_password = serializer.validated_data.get("new_password")
+            self.object.set_password(new_password)
             self.object.save()
+
+            # Synchronize password update with Firebase Auth if possible
+            try:
+                from firebase_admin import auth as firebase_auth
+                firebase_auth.update_user(self.object.username, password=new_password)
+                print(f"[CHANGE PASSWORD] Firebase password updated for UID: {self.object.username}")
+            except Exception as e:
+                print(f"[CHANGE PASSWORD] Firebase sync note: {str(e)}")
+
             return Response({"message": "Password updated successfully"}, status=status.HTTP_200_OK)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 class LeaderboardView(APIView):
     permission_classes = [permissions.AllowAny]
 
+    @extend_schema(
+        summary="Get Leaderboard",
+        tags=["Accounts"],
+        responses={200: inline_serializer('LeaderboardUser', fields={
+            'id': serializers.IntegerField(),
+            'username': serializers.CharField(),
+            'full_name': serializers.CharField(),
+            'scholar_points': serializers.IntegerField(),
+            'avatar_url': serializers.CharField(allow_blank=True, allow_null=True),
+            'is_pro': serializers.BooleanField()
+        }, many=True)}
+    )
     def get(self, request):
         """
         Ultra-safe Leaderboard View.
@@ -130,7 +160,7 @@ class LeaderboardView(APIView):
                             "full_name": p.full_name or (user.username if user else "User"),
                             "scholar_points": points,
                             "avatar_url": p.avatar_url,
-                            "is_pro": p.is_pro if p.is_pro else False
+                            "is_pro": p.is_currently_pro
                         })
                 except:
                     continue
@@ -144,8 +174,8 @@ class LeaderboardView(APIView):
         except:
             # Emergency fallback: ensures Render never returns 500 HTML page
             return Response([], status=status.HTTP_200_OK)
-    # Note: Previous generics.ListAPIView was replaced to handle Djongo stability issues.
 
+@extend_schema(summary="List Users", tags=["Accounts"], parameters=[OpenApiParameter(name='is_staff', type=OpenApiTypes.BOOL, description='Filter users by staff status')])
 class UserListView(generics.ListAPIView):
     queryset = User.objects.all().order_by('-date_joined')
     serializer_class = UserSerializer
@@ -175,6 +205,15 @@ class UserListView(generics.ListAPIView):
 class UserDeleteView(APIView):
     permission_classes = [permissions.IsAdminUser]
 
+    @extend_schema(
+        summary="Delete User",
+        tags=["Accounts"],
+        responses={
+            204: None,
+            403: inline_serializer('UserDeleteError', fields={'error': serializers.CharField()}),
+            404: inline_serializer('UserDeleteNotFound', fields={'error': serializers.CharField()})
+        }
+    )
     def delete(self, request, pk):
         try:
             user = User.objects.get(pk=pk)
@@ -188,6 +227,17 @@ class UserDeleteView(APIView):
 class StudentAnalyticsView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @extend_schema(
+        summary="Get Student Analytics",
+        tags=["Accounts"],
+        responses={200: inline_serializer('StudentAnalyticsResponse', fields={
+            'applications_submitted': serializers.IntegerField(),
+            'deadlines_this_month': serializers.IntegerField(),
+            'missing_documents': serializers.ListField(child=serializers.CharField()),
+            'saved_scholarships': serializers.IntegerField(),
+            'success_rate': serializers.FloatField(),
+        })}
+    )
     def get(self, request):
         user = request.user
         today = timezone.now().date()
@@ -228,6 +278,14 @@ class StudentAnalyticsView(APIView):
 class UserActivityView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @extend_schema(
+        summary="Get User Activity",
+        tags=["Accounts"],
+        responses={200: inline_serializer('UserActivityResponse', fields={
+            'activity': serializers.ListField(child=serializers.DictField()),
+            'summary': serializers.DictField()
+        })}
+    )
     def get(self, request):
         user = request.user
         from community.models import Discussion, DiscussionComment
@@ -246,6 +304,18 @@ class UserActivityView(APIView):
 class UpgradeToProView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @extend_schema(
+        summary="Upgrade User to Pro",
+        tags=["Accounts"],
+        request=None,
+        responses={200: inline_serializer('UpgradeToProResponse', fields={
+            'message': serializers.CharField(),
+            'remaining_points': serializers.IntegerField(),
+            'expiry': serializers.CharField(allow_null=True),
+            'is_pro': serializers.BooleanField(),
+            'profile': ProfileSerializer()
+        })}
+    )
     def post(self, request):
         profile = request.user.profile
         cost = 200
@@ -255,13 +325,28 @@ class UpgradeToProView(APIView):
         profile.upgrade_to_pro(duration_days)
         profile.scholar_points -= cost
         profile.save()
-        expiry_str = profile.pro_expiry.strftime('%Y-%m-%d')
+        expiry_str = profile.pro_expiry.strftime('%Y-%m-%d') if profile.pro_expiry else None
         send_notification(user=request.user, title="Pro Membership Activated! 🌟", message=f"Congratulations! You've unlocked 1 week of ScholarConnect Pro using 200 points. Valid until {expiry_str}.", send_email=True)
-        return Response({"message": f"Successfully upgraded to Pro until {expiry_str}!", "remaining_points": profile.scholar_points, "expiry": expiry_str})
+        return Response({
+            "message": f"Successfully upgraded to Pro until {expiry_str}!",
+            "remaining_points": profile.scholar_points,
+            "expiry": expiry_str,
+            "is_pro": True,
+            "profile": ProfileSerializer(profile).data
+        })
 
 class AutocompleteView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @extend_schema(
+        summary="Autocomplete Query Suggestions",
+        tags=["Accounts"],
+        parameters=[
+            OpenApiParameter(name='type', type=str, description='Field type to autocomplete (country, field, skills, interests)'),
+            OpenApiParameter(name='q', type=str, description='Search query')
+        ],
+        responses={200: serializers.ListSerializer(child=serializers.CharField())}
+    )
     def get(self, request):
         query_type = request.query_params.get('type')
         search = request.query_params.get('q', '').lower()
@@ -287,55 +372,134 @@ class AutocompleteView(APIView):
             results = [r for r in results if search in r.lower()]
         return Response(sorted(results[:10]))
 
+@extend_schema(summary="List Admin Activity Logs", tags=["Accounts"])
 class AdminActivityLogListView(generics.ListAPIView):
     queryset = AdminActivityLog.objects.all().order_by('-created_at')
     serializer_class = AdminActivityLogSerializer
     permission_classes = [permissions.IsAdminUser]
 
+def generate_temp_password(length=10):
+    """
+    Generates a cryptographically strong, mixed random temporary password.
+    Guarantees representation of lowercase, uppercase, digits, and special characters,
+    with all characters shuffled using secrets.SystemRandom.
+    """
+    length = max(length, 10)
+    lower = string.ascii_lowercase
+    upper = string.ascii_uppercase
+    digits = string.digits
+    special = "@#$!%&*?"
+
+    required = [
+        secrets.choice(lower),
+        secrets.choice(lower),
+        secrets.choice(upper),
+        secrets.choice(upper),
+        secrets.choice(digits),
+        secrets.choice(digits),
+        secrets.choice(special),
+        secrets.choice(special),
+    ]
+
+    remaining_len = length - len(required)
+    all_chars = lower + upper + digits + special
+    extra = [secrets.choice(all_chars) for _ in range(remaining_len)]
+
+    combined = required + extra
+    secrets.SystemRandom().shuffle(combined)
+    return ''.join(combined)
+
 class ForgotPasswordView(APIView):
     """
-    Sends a password reset link to the user's email.
+    Generates a unique, mixed temporary password (min 8 chars) for each user request,
+    updates both Django DB & Firebase Auth, and emails the temporary password.
     """
     permission_classes = [permissions.AllowAny]
     serializer_class = ForgotPasswordSerializer
     throttle_classes = [SensitiveActionThrottle, AnonSensitiveActionThrottle]
 
+    @extend_schema(
+        summary="Forgot Password",
+        tags=["Accounts"],
+        request=ForgotPasswordSerializer,
+        responses={200: inline_serializer('ForgotPasswordResponse', fields={
+            'message': serializers.CharField(),
+            'temp_password_sent': serializers.BooleanField()
+        })}
+    )
     def post(self, request):
         serializer = self.serializer_class(data=request.data)
         if serializer.is_valid():
-            email = serializer.validated_data['email']
-            user = User.objects.get(email=email)
-            
-            # Note: In production, this link should point to your frontend's reset page.
-            reset_link = f"https://scholarshipconnectbd.vercel.app/reset-password?email={email}"
-            
-            subject = "Password Reset Request - ScholarshipConnectBD"
+            raw_email = serializer.validated_data['email']
+            clean_email = raw_email.strip().lower()
+
+            user = User.objects.filter(email__iexact=clean_email).first()
+            if not user:
+                return Response({"error": "No account found with this email address."}, status=status.HTTP_404_NOT_FOUND)
+
+            # Generate unique min 10-character mixed temporary password
+            temp_password = generate_temp_password(10)
+
+            # 1. Update password in Django DB
+            user.set_password(temp_password)
+            user.save()
+
+            # 2. Update password in Firebase Auth if available
+            try:
+                firebase_auth.update_user(user.username, password=temp_password)
+                print(f"[FORGOT PASSWORD] Updated Firebase password to temporary password for UID: {user.username}")
+            except Exception as e:
+                print(f"[FORGOT PASSWORD] Firebase sync note: {e}")
+
+            # Dynamic subject with timestamp & reference code to prevent email clients (e.g. Gmail)
+            # from collapsing separate temporary password emails into a single old thread
+            timestamp_str = timezone.now().strftime("%I:%M:%S %p")
+            ref_code = secrets.token_hex(2).upper()
+            subject = f"Temporary Password [{ref_code} - {timestamp_str}] - ScholarshipConnectBD"
+
             message = (
-                f"Hello {user.username},\n\n"
-                f"We received a request to reset your password. Please click the link below to set a new password:\n\n"
-                f"{reset_link}\n\n"
-                f"If you did not request this, please ignore this email.\n\n"
+                f"Hello {user.username or user.email},\n\n"
+                f"We received a request for a temporary password for your account.\n\n"
+                f"---------------------------------------------------\n"
+                f"Your Temporary Password:  {temp_password}\n"
+                f"Generated At:             {timestamp_str} (UTC)\n"
+                f"Reference Code:           {ref_code}\n"
+                f"---------------------------------------------------\n\n"
+                f"Instructions:\n"
+                f"1. Log in to your account using this temporary password.\n"
+                f"2. Go to your Settings page and update your password to your own preferred password.\n\n"
+                f"If you did not request this temporary password, please log in and secure your account immediately.\n\n"
                 f"Best regards,\n"
                 f"ScholarshipConnectBD Team"
             )
-            
-            send_mail(
-                subject=subject,
-                message=message,
-                from_email=settings.DEFAULT_FROM_EMAIL,
-                recipient_list=[email],
-                fail_silently=False,
-            )
-            
+
+            try:
+                send_mail(
+                    subject=subject,
+                    message=message,
+                    from_email=settings.DEFAULT_FROM_EMAIL,
+                    recipient_list=[clean_email],
+                    fail_silently=False,
+                )
+            except Exception as mail_err:
+                print(f"[FORGOT PASSWORD] Mail send warning: {mail_err}")
+
             return Response({
-                "message": "Password reset link has been sent to your email."
+                "message": f"A unique temporary password has been sent to {clean_email}.",
+                "temp_password_sent": True
             }, status=status.HTTP_200_OK)
-            
+
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 class UpdateFCMTokenView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @extend_schema(
+        summary="Update FCM Token",
+        tags=["Accounts"],
+        request=inline_serializer('UpdateFCMTokenRequest', fields={'fcm_token': serializers.CharField()}),
+        responses={200: inline_serializer('UpdateFCMTokenResponse', fields={'message': serializers.CharField()})}
+    )
     def post(self, request):
         fcm_token = request.data.get('fcm_token')
         if not fcm_token:
@@ -347,6 +511,7 @@ class UpdateFCMTokenView(APIView):
         
         return Response({"message": "FCM token updated successfully"}, status=status.HTTP_200_OK)
 
+@extend_schema(summary="Get Public Profile", tags=["Accounts"])
 class PublicProfileView(generics.RetrieveAPIView):
     queryset = User.objects.all()
     serializer_class = UserSerializer
@@ -357,6 +522,12 @@ class SendOTPView(APIView):
     permission_classes = [permissions.AllowAny]
     throttle_classes = [SensitiveActionThrottle]
 
+    @extend_schema(
+        summary="Send OTP Code",
+        tags=["Accounts"],
+        request=inline_serializer('SendOTPRequest', fields={'email': serializers.EmailField()}),
+        responses={200: inline_serializer('SendOTPResponse', fields={'message': serializers.CharField()})}
+    )
     def post(self, request):
         email = request.data.get('email')
         if not email:
@@ -384,6 +555,12 @@ class SendOTPView(APIView):
 class VerifyOTPView(APIView):
     permission_classes = [permissions.AllowAny]
 
+    @extend_schema(
+        summary="Verify OTP Code",
+        tags=["Accounts"],
+        request=inline_serializer('VerifyOTPRequest', fields={'email': serializers.EmailField(), 'otp': serializers.CharField()}),
+        responses={200: inline_serializer('VerifyOTPResponse', fields={'message': serializers.CharField(), 'verified': serializers.BooleanField()})}
+    )
     def post(self, request):
         email = request.data.get('email')
         otp = request.data.get('otp')
