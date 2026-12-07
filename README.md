@@ -47,6 +47,9 @@
 
 ---
 
+## 📁 Project Structure
+
+```text
 ScholarshipConnect-BD/
 │
 ├── web/                              # Frontend (Next.js + TypeScript)
@@ -129,6 +132,8 @@ ScholarshipConnect-BD/
 ├── README.md                         # Project documentation
 ├── LICENSE                           # Project license
 └── package.json                      # Root workspace configuration
+```
+
 ---
 
 ## 🚀 Getting Started
