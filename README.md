@@ -35,9 +35,8 @@
 - Django
 - Django REST Framework
 
-### Database
-- SQLite (for Development)
-- PostgreSQL (for Production)
+### Databaset
+- MongoDB
 
 ### Development Tools
 - Git
